@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    collections::HashSet,
     ops::Range,
     rc::Rc,
     sync::Arc,
@@ -17,8 +18,8 @@ use crate::{
     CloseFile,
     workbook::{
         CellBorders, CellCoord, CellData, CellDisplayFormat, CellRange, CellRawValue,
-        SearchDirection, SelectionEdgeSides, SheetData, SheetMerges, SheetRowLayout, WorkbookData,
-        find_next_match,
+        DEFAULT_COLUMN_WIDTH, DEFAULT_ROW_HEIGHT, SearchDirection, SelectionEdgeSides, SheetData,
+        SheetMerges, SheetRowLayout, WorkbookData, auto_row_height_with_overrides, find_next_match,
     },
 };
 
@@ -82,6 +83,7 @@ actions!(
     [
         CopySelection,
         OpenSearch,
+        ToggleWrap,
         MoveUp,
         MoveDown,
         MoveLeft,
@@ -100,6 +102,7 @@ pub(crate) fn bind_viewer_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-c", CopySelection, Some("SpreadsheetViewer")),
         KeyBinding::new("cmd-f", OpenSearch, Some("SpreadsheetViewer")),
+        KeyBinding::new("alt-w", ToggleWrap, Some("SpreadsheetViewer")),
         KeyBinding::new("up", MoveUp, Some("SpreadsheetViewer")),
         KeyBinding::new("down", MoveDown, Some("SpreadsheetViewer")),
         KeyBinding::new("left", MoveLeft, Some("SpreadsheetViewer")),
@@ -345,6 +348,11 @@ struct SheetLayout {
     pinned_rows: usize,
     pinned_columns: usize,
     merges: SheetMerges,
+    /// Cells the user has toggled to wrap at view time (the "Wrap Text" toggle).
+    /// The source file is never mutated — this is session-only per-sheet state,
+    /// layered over each cell's own `wrap_text` style when building row cells and
+    /// when computing wrapped row heights.
+    wrapped: HashSet<CellCoord>,
 }
 
 #[derive(Clone)]
@@ -375,6 +383,7 @@ impl SheetLayout {
             pinned_rows: sheet.freeze().rows.min(sheet.row_count()),
             pinned_columns: sheet.freeze().columns.min(sheet.col_count()),
             merges: sheet.merges().clone(),
+            wrapped: HashSet::new(),
         }
     }
 
@@ -896,6 +905,97 @@ impl SpreadsheetViewer {
         let text = self.active_sheet().range_to_tsv(self.selection.range);
         let html = self.active_sheet().range_to_html(self.selection.range);
         write_rich_clipboard(&text, &html, cx);
+    }
+
+    /// Toggle view-time text wrapping on the current selection, mirroring
+    /// Excel's Wrap Text button: if every selected cell is already wrapped it
+    /// turns wrapping off, otherwise it turns it on for the whole selection, and
+    /// affected rows grow (or shrink back) to fit. Source data is never mutated.
+    fn toggle_wrap(&mut self, _: &ToggleWrap, _: &mut Window, cx: &mut Context<'_, Self>) {
+        let coords = self.selected_coords();
+        if coords.is_empty() {
+            return;
+        }
+
+        let active = self.active_sheet;
+        let wrapped = &mut self.layouts[active].wrapped;
+        let turn_off = coords.iter().all(|coord| wrapped.contains(coord));
+        for coord in &coords {
+            if turn_off {
+                wrapped.remove(coord);
+            } else {
+                wrapped.insert(*coord);
+            }
+        }
+
+        let mut rows: Vec<usize> = coords.iter().map(|coord| coord.row).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        self.recompute_wrapped_heights(&rows);
+        cx.notify();
+    }
+
+    /// Every cell in the current selection (the active range plus any
+    /// cmd-clicked extra ranges), clamped to the sheet's bounds. Returns empty
+    /// if the selection is implausibly large so a stray whole-sheet selection
+    /// can't balloon the wrap-override set.
+    fn selected_coords(&self) -> Vec<CellCoord> {
+        const MAX_WRAP_TOGGLE_CELLS: usize = 1_000_000;
+        let sheet = self.active_sheet();
+        let (row_count, col_count) = (sheet.row_count(), sheet.col_count());
+        if row_count == 0 || col_count == 0 {
+            return Vec::new();
+        }
+
+        let mut coords = Vec::new();
+        for range in std::iter::once(self.selection.range).chain(self.extra_ranges.iter().copied())
+        {
+            let range = range.normalized();
+            let last_row = range.end.row.min(row_count - 1);
+            let last_col = range.end.col.min(col_count - 1);
+            let cell_count = (last_row.saturating_sub(range.start.row) + 1)
+                .saturating_mul(last_col.saturating_sub(range.start.col) + 1);
+            if coords.len().saturating_add(cell_count) > MAX_WRAP_TOGGLE_CELLS {
+                return Vec::new();
+            }
+            for row in range.start.row..=last_row {
+                for col in range.start.col..=last_col {
+                    coords.push(CellCoord::new(row, col));
+                }
+            }
+        }
+        coords
+    }
+
+    /// Recompute the height of `rows` from the source data plus the active
+    /// sheet's wrap overrides, so wrapped cells get a tall enough row and rows
+    /// whose overrides were cleared fall back to their natural height.
+    fn recompute_wrapped_heights(&mut self, rows: &[usize]) {
+        let active = self.active_sheet;
+        let sheet = self.workbook.sheet(active);
+        let layout = &self.layouts[active];
+        let col_count = sheet.col_count();
+
+        let updates: Vec<(usize, f32)> = rows
+            .iter()
+            .map(|&row| {
+                let cells: Vec<CellData> = (0..col_count)
+                    .map(|col| sheet.cell_data(row, col))
+                    .collect();
+                let wrapped = auto_row_height_with_overrides(
+                    &cells,
+                    &layout.column_widths,
+                    DEFAULT_COLUMN_WIDTH,
+                    DEFAULT_ROW_HEIGHT,
+                    |col| layout.wrapped.contains(&CellCoord::new(row, col)),
+                );
+                // Never shrink below the file's own row height (explicit heights
+                // and file-native wrapping already baked in at load time).
+                (row, sheet.row_height(row).max(wrapped))
+            })
+            .collect();
+
+        self.layouts[active].set_row_heights(&updates);
     }
 
     fn open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1616,6 +1716,7 @@ impl Render for SpreadsheetViewer {
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::copy_selection))
             .on_action(cx.listener(Self::open_search))
+            .on_action(cx.listener(Self::toggle_wrap))
             .on_action(cx.listener(Self::close_file))
             .on_action(cx.listener(|viewer, _: &MoveUp, _, cx| {
                 viewer.move_selection(MoveDir::Up, false, cx);
@@ -3520,7 +3621,12 @@ fn build_row_cells(
 ) -> Vec<RowCell> {
     (start_col..end_col)
         .map(|col_ix| {
-            let data = sheet.cell_data(row_ix, col_ix);
+            let mut data = sheet.cell_data(row_ix, col_ix);
+            // Layer the view-time Wrap Text toggle over the file's own style so
+            // the cell renders (and measures) as wrapped without touching source.
+            if layout.wrapped.contains(&CellCoord::new(row_ix, col_ix)) {
+                data.style.wrap_text = true;
+            }
             let (text, formula_fallback) = cell_display_text(&data);
             let text_width = measure_cell_text_width(&data, &text, formula_fallback, window);
             let borders = effective_cell_borders(sheet, row_ix, col_ix, data.style.borders);
@@ -4467,6 +4573,7 @@ mod tests {
             pinned_rows: 0,
             pinned_columns: 0,
             merges: SheetMerges::default(),
+            wrapped: HashSet::new(),
         };
 
         layout.set_column_widths(&[(0, 140.0), (1, 1.0)]);
@@ -4627,6 +4734,7 @@ mod tests {
             pinned_rows: 0,
             pinned_columns: 0,
             merges: SheetMerges::default(),
+            wrapped: HashSet::new(),
         };
 
         assert_float_eq(layout.row_height(999_999), 24.0);
@@ -4865,6 +4973,7 @@ mod tests {
             pinned_rows: 0,
             pinned_columns: 0,
             merges: SheetMerges::default(),
+            wrapped: HashSet::new(),
         }
     }
 
@@ -4877,6 +4986,7 @@ mod tests {
             pinned_rows: 0,
             pinned_columns: 0,
             merges: SheetMerges::default(),
+            wrapped: HashSet::new(),
         }
     }
 

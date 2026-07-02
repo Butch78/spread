@@ -976,6 +976,29 @@ fn auto_row_height(
     default_column_width: f32,
     default_row_height: f32,
 ) -> f32 {
+    auto_row_height_with_overrides(
+        row,
+        column_widths,
+        default_column_width,
+        default_row_height,
+        |_| false,
+    )
+}
+
+/// Like [`auto_row_height`], but treats any column for which `force_wrap`
+/// returns `true` as wrapped in addition to whatever the cell's own style says.
+///
+/// This backs the viewer's view-time "Wrap Text" toggle: the toggle layers
+/// wrapping over the file's styles without mutating the source, and the row must
+/// grow tall enough to fit the wrapped lines just as it does for cells the file
+/// itself marks wrapped.
+pub(crate) fn auto_row_height_with_overrides(
+    row: &[CellData],
+    column_widths: &[f32],
+    default_column_width: f32,
+    default_row_height: f32,
+    force_wrap: impl Fn(usize) -> bool,
+) -> f32 {
     let line_count = row
         .iter()
         .enumerate()
@@ -985,7 +1008,7 @@ fn auto_row_height(
                 .copied()
                 .filter(|width| *width > 0.0)
                 .unwrap_or(default_column_width);
-            estimated_cell_line_count(cell, width)
+            estimated_cell_line_count(cell, width, force_wrap(col_ix))
         })
         .max()
         .unwrap_or(1);
@@ -998,20 +1021,21 @@ fn auto_row_height(
     default_row_height + ((line_count - 1) as f32 * line_height)
 }
 
-fn estimated_cell_line_count(cell: &CellData, width: f32) -> usize {
+fn estimated_cell_line_count(cell: &CellData, width: f32, force_wrap: bool) -> usize {
     if cell.value.is_empty() {
         return 1;
     }
 
+    let wrap = cell.style.wrap_text || force_wrap;
     let has_line_breaks = cell.value.contains('\n');
-    if !cell.style.wrap_text && !has_line_breaks {
+    if !wrap && !has_line_breaks {
         return 1;
     }
 
     cell.value
         .split('\n')
         .map(|line| {
-            if cell.style.wrap_text {
+            if wrap {
                 wrapped_line_count(line, width)
             } else {
                 1
@@ -1078,7 +1102,7 @@ pub(crate) enum CellRawValue {
     Text,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CellCoord {
     pub(crate) row: usize,
     pub(crate) col: usize,
@@ -1499,11 +1523,35 @@ fn formula_with_equals(formula: &str) -> String {
     }
 }
 
+/// Renders an unformatted (General-format) float the way a spreadsheet does:
+/// without the binary floating-point noise that `f64::to_string` surfaces.
+///
+/// `f64::to_string` prints the shortest string that round-trips to the exact
+/// double, so a value that is genuinely `-13.9699999…` (the result of most
+/// arithmetic and many imports) prints as `-13.969999999999999` rather than
+/// `-13.97`. Excel avoids this by keeping ~15 significant digits internally and
+/// never displaying more, which collapses the accumulated error. We do the
+/// same: round to 15 significant figures, then let `to_string` produce the
+/// shortest clean representation of the rounded value.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn display_float(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{value:.0}")
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{value:.0}");
+    }
+    // Number of decimal places that yields 15 significant figures for this
+    // magnitude. Small values (magnitude < 0) get *more* decimals so they are
+    // not rounded away to zero; large values get fewer. `value` is finite and
+    // non-zero here, so `magnitude` is finite and `decimals` lands in `0..=15`.
+    let magnitude = value.abs().log10().floor();
+    let decimals = (14.0 - magnitude).clamp(0.0, 15.0) as usize;
+    let rounded: f64 = format!("{value:.decimals$}").parse().unwrap_or(value);
+    if rounded.fract() == 0.0 && rounded.abs() < 1e15 {
+        format!("{rounded:.0}")
     } else {
-        value.to_string()
+        rounded.to_string()
     }
 }
 
@@ -2666,6 +2714,50 @@ mod tests {
         );
 
         assert!((sheet.row_height(0) - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn display_float_hides_binary_floating_point_noise() {
+        // The value a naive `f64::to_string` renders as "-13.969999999999999".
+        assert_eq!(display_float(0.1 + 0.2 - 14.27), "-13.97");
+        assert_eq!(display_float(0.1 + 0.2), "0.3");
+        // Clean values and integers are untouched.
+        assert_eq!(display_float(13.97), "13.97");
+        assert_eq!(display_float(-42.0), "-42");
+        assert_eq!(display_float(1234.5), "1234.5");
+        // Small magnitudes keep enough precision instead of rounding to zero.
+        assert_eq!(display_float(0.000_012_5), "0.0000125");
+        // Non-finite values fall back to the plain representation.
+        assert_eq!(display_float(f64::INFINITY), "inf");
+    }
+
+    #[test]
+    fn wrap_override_grows_row_height_like_a_wrapped_cell() {
+        // A long single-line value that overflows a narrow column.
+        let cells = vec![CellData {
+            value: "the quick brown fox jumps over the lazy dog".to_owned(),
+            raw_value: CellRawValue::Text,
+            ..Default::default()
+        }];
+        let column_widths = [60.0];
+
+        let natural = auto_row_height_with_overrides(
+            &cells,
+            &column_widths,
+            DEFAULT_COLUMN_WIDTH,
+            DEFAULT_ROW_HEIGHT,
+            |_| false,
+        );
+        let wrapped = auto_row_height_with_overrides(
+            &cells,
+            &column_widths,
+            DEFAULT_COLUMN_WIDTH,
+            DEFAULT_ROW_HEIGHT,
+            |col| col == 0,
+        );
+
+        assert!((natural - DEFAULT_ROW_HEIGHT).abs() < f32::EPSILON);
+        assert!(wrapped > natural);
     }
 
     #[test]
